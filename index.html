@@ -61,24 +61,32 @@
 
     const lista = document.getElementById("lista-conversaciones");
     const pantallaLogin = document.getElementById("pantalla-login");
-    const mostrarLogin = () => {
+    const mostrarLogin = (mensajeError = "") => {
       token = null;
       conversacionId = null;
       localStorage.removeItem("token");
       localStorage.removeItem("conversacion_id");
       contenedor.innerHTML = "";
       lista.innerHTML = "";
+      document.getElementById("login-error").textContent =
+        typeof mensajeError === "string" ? mensajeError : "";
       pantallaLogin.classList.remove("oculto");
     };
 
-    // fetch que agrega el token y vuelve al login si el servidor responde 401
+    // Lee localStorage en cada peticion y muestra el 401 en pantalla si falta o es invalido
     const apiFetch = async (url, opciones = {}) => {
+      const tokenActual = localStorage.getItem("token");
       const headers = { ...(opciones.headers || {}) };
-      if (token) headers["Authorization"] = `Bearer ${token}`;
+      if (tokenActual) headers["Authorization"] = `Bearer ${tokenActual}`;
       const res = await fetch(url, { ...opciones, headers });
-      if (res.status === 401 && token) {
-        mostrarLogin();
-        throw new Error("Sesión expirada");
+      if (res.status === 401) {
+        let detalle = "No autenticado";
+        try {
+          const errData = await res.clone().json();
+          if (errData.detail) detalle = errData.detail;
+        } catch (_) {}
+        mostrarLogin(`Error 401: ${detalle} (token eliminado o inválido)`);
+        throw new Error(`Error 401: ${detalle}`);
       }
       return res;
     };
@@ -88,7 +96,6 @@
         `En línea · Conversación #${conversacionId}`;
     };
 
-    
     const cargarConversaciones = async () => {
       const res = await apiFetch(`${API}/conversaciones`);
       const convs = await res.json();
@@ -243,7 +250,9 @@
       } catch (err) {
         pensando.classList.remove("pensando");
         pensando.classList.add("error");
-        pensando.textContent = "No se pudo conectar con el servidor.";
+        pensando.textContent = err.message.startsWith("Error 401")
+          ? err.message
+          : "No se pudo conectar con el servidor.";
       }
       boton.disabled = false;
       botonImagen.disabled = false;
@@ -268,11 +277,18 @@
         });
         const datos = await res.json();
         pensando.classList.remove("pensando");
-        renderizarMarkdown(pensando, datos.Respuesta);
+        if (!res.ok) {
+          pensando.classList.add("error");
+          pensando.textContent = typeof datos.detail === "string" ? datos.detail : `Error ${res.status}`;
+        } else {
+          renderizarMarkdown(pensando, datos.Respuesta);
+        }
       } catch (err) {
         pensando.classList.remove("pensando");
         pensando.classList.add("error");
-        pensando.textContent = "No se pudo conectar con el servidor.";
+        pensando.textContent = err.message.startsWith("Error 401")
+          ? err.message
+          : "No se pudo conectar con el servidor.";
       }
       boton.disabled = false;
       input.focus();
@@ -370,10 +386,10 @@
       }
     };
 
-    document.getElementById("boton-salir").onclick = mostrarLogin;
+    document.getElementById("boton-salir").onclick = () => mostrarLogin();
 
     const arrancar = async () => {
-      if (!token) return mostrarLogin();
+      if (!localStorage.getItem("token")) return mostrarLogin();
       await iniciar();
     };
 

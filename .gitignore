@@ -1,0 +1,6 @@
+venv/
+.venv/
+__pycache__/
+.auth_secret
+.env
+*.db
