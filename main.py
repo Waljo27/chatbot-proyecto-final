@@ -6,6 +6,7 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Field, Session, SQLModel, create_engine, select, text
 from datetime import datetime, timezone
 import base64
@@ -44,22 +45,38 @@ class Conversacion(SQLModel, table=True):
 sqlite_file_name = "chatbot.db"
 sqlite_url = f"sqlite:///{sqlite_file_name}"
 
-connect_args = {"check_same_thread": False}
-engine = create_engine(sqlite_url, connect_args=connect_args)
+
+def _normalizar_url(url: str) -> str:
+    """Adapta URLs de Postgres al driver psycopg usado por SQLAlchemy."""
+    url = url.strip()
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    if url.startswith("postgresql://"):
+        url = "postgresql+psycopg://" + url[len("postgresql://"):]
+    return url
+
+
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+if DATABASE_URL:
+    engine = create_engine(_normalizar_url(DATABASE_URL), pool_pre_ping=True)
+else:
+    engine = create_engine(sqlite_url, connect_args={"check_same_thread": False})
+
 
 def create_db_and_tables():
     SQLModel.metadata.create_all(engine)
-    # create_all no agrega columnas a tablas existentes: migracion manual
-    with engine.begin() as conn:
-        for tabla in ("conversacion", "mensaje"):
-            cols = [r[1] for r in conn.execute(text(f"PRAGMA table_info({tabla})"))]
-            if "usuario_id" not in cols:
-                conn.execute(text(f"ALTER TABLE {tabla} ADD COLUMN usuario_id INTEGER REFERENCES usuario(id)"))
-        cols = [r[1] for r in conn.execute(text("PRAGMA table_info(mensaje)"))]
-        if "tipo" not in cols:
-            conn.execute(text("ALTER TABLE mensaje ADD COLUMN tipo VARCHAR DEFAULT 'texto' NOT NULL"))
-        if "imagen_path" not in cols:
-            conn.execute(text("ALTER TABLE mensaje ADD COLUMN imagen_path VARCHAR"))
+    # create_all no agrega columnas a tablas existentes: migracion manual solo para SQLite
+    if engine.dialect.name == "sqlite":
+        with engine.begin() as conn:
+            for tabla in ("conversacion", "mensaje"):
+                cols = [r[1] for r in conn.execute(text(f"PRAGMA table_info({tabla})"))]
+                if "usuario_id" not in cols:
+                    conn.execute(text(f"ALTER TABLE {tabla} ADD COLUMN usuario_id INTEGER REFERENCES usuario(id)"))
+            cols = [r[1] for r in conn.execute(text("PRAGMA table_info(mensaje)"))]
+            if "tipo" not in cols:
+                conn.execute(text("ALTER TABLE mensaje ADD COLUMN tipo VARCHAR DEFAULT 'texto' NOT NULL"))
+            if "imagen_path" not in cols:
+                conn.execute(text("ALTER TABLE mensaje ADD COLUMN imagen_path VARCHAR"))
 
 # ---------- Autenticacion ----------
 SECRET_FILE = ".auth_secret"
@@ -138,8 +155,6 @@ def conversacion_del_usuario(session: Session, conversacion_id: int, usuario: Us
         raise HTTPException(status_code=404, detail="Conversacion no encontrada")
     return conv
 
-# Code above omitted 👆
-
 app = FastAPI()
 APP_DIR = Path(__file__).resolve().parent
 
@@ -154,10 +169,16 @@ def estilos_chatbot():
     return FileResponse(APP_DIR / "styles.css", media_type="text/css")
 
 
-
 @app.on_event("startup")
 def on_startup():
-    create_db_and_tables()
+    try:
+        create_db_and_tables()
+    except SQLAlchemyError:
+        raise RuntimeError(
+            "No se pudo inicializar la base de datos. Revisa la conexión y los permisos."
+        ) from None
+    print(f"Base de datos conectada: {engine.dialect.name}")
+
 
 # Configurar el middleware de CORS
 app.add_middleware(
@@ -230,13 +251,11 @@ def crear_conversacion(session: SessionDep, usuario: UsuarioDep):
     session.refresh(conversacion)
     return conversacion
 
-@app.post("/chat/") # cambiar a POST
+@app.post("/chat/")
 def llamar_ia(mensaje: MensajeEntrada, session: SessionDep, usuario: UsuarioDep):
     conversacion_del_usuario(session, mensaje.conversacion_id, usuario)
-    # en esta linea deberíamos guardar el mensaje que llega del humano
     ahora = datetime.now(timezone.utc).isoformat()
     session.add(Mensaje(rol="usuario", texto=mensaje.texto, fecha=ahora, conversacion_id=mensaje.conversacion_id, usuario_id=usuario.id))
-    # Recuperamos el historial desde la base de datos para enviarlo como contexto
     session.flush()
     historial = session.exec(select(Mensaje).where(Mensaje.conversacion_id == mensaje.conversacion_id).order_by(Mensaje.id)).all()
     steps = [
@@ -255,7 +274,6 @@ def llamar_ia(mensaje: MensajeEntrada, session: SessionDep, usuario: UsuarioDep)
             "en el cuadro de texto y pulse el boton 'Imagen' (junto a Enviar). Responde siempre en texto normal."
         ),
     )
-    # En esta linea guardamos el mensaje de la IA
     ahora = datetime.now(timezone.utc).isoformat()
     respuesta = Mensaje(rol="bot", texto=inferencia.output_text, fecha=ahora, conversacion_id=mensaje.conversacion_id, usuario_id=usuario.id)
     session.add(respuesta)
@@ -275,7 +293,6 @@ def generar_imagen(entrada: MensajeEntrada, session: SessionDep, usuario: Usuari
     if not prompt:
         raise HTTPException(status_code=422, detail="Describe la imagen que quieres generar")
 
-    # limite diario por usuario (control de costo)
     desde = datetime.fromtimestamp(time.time() - 86400, timezone.utc).isoformat()
     recientes = session.exec(
         select(Mensaje).where(
@@ -320,7 +337,6 @@ def obtener_imagen(mensaje_id: int, session: SessionDep, usuario: UsuarioDep):
         raise HTTPException(status_code=404, detail="Archivo no encontrado")
     return FileResponse(ruta)
 
-# va a ser necesario definir un endpoint GET que me permita obtener TODOS los mensajes
 @app.get("/mensajes/")
 def leer_mensajes(
     session: SessionDep,
@@ -359,9 +375,8 @@ def eliminar_conversacion(conversacion_id: int, session: SessionDep, usuario: Us
         if m.tipo == "imagen" and m.imagen_path:
             Path(m.imagen_path).unlink(missing_ok=True)
         session.delete(m)
+    # En PostgreSQL las llaves foraneas exigen eliminar los mensajes antes que la conversacion
+    session.flush()
     session.delete(conversacion)
     session.commit()
     return {"ok": True, "mensajes_eliminados": len(mensajes)}
-
-# SELECT * Mensaje
-# WHERE conversacion_id = X
